@@ -1,0 +1,2 @@
+/proc/extra()
+	announce("extra")

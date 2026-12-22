@@ -1,0 +1,6 @@
+#include "code/defines.dm"
+#include "code/things.dm"
+#include "code/global.dm"
+#ifdef EXTRA
+#include "code/extra.dm"
+#endif
