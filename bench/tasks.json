@@ -1,0 +1,71 @@
+{
+  "codebase": "https://github.com/vgstation-coders/vgstation13",
+  "commit": "8283d8295a928d6319a6c785733881876e389ecb",
+  "dme": "vgstation13.dme",
+  "checkout": [
+    "*.dm",
+    "*.dme",
+    "*.dmf",
+    "*.dms",
+    "*.md",
+    "*.txt",
+    "*.toml",
+    "/maps/tgstation.dmm"
+  ],
+  "tasks": [
+    {
+      "id": "rename-cell-updateicon",
+      "kind": "rename",
+      "type": "/obj/item/weapon/cell",
+      "name": "updateicon",
+      "new": "refresh_cell_icon",
+      "why": "Used in many files; ten unrelated types have a proc with this name",
+      "prompt": "In this BYOND DM codebase, rename the proc `updateicon` that `/obj/item/weapon/cell` declares to `refresh_cell_icon`. Rename its overrides on subtypes of `/obj/item/weapon/cell` and every call to it as well, wherever they are in the code. Other types have unrelated procs called `updateicon`: those, and the calls to them, must keep their name. Edit the files directly. There is no compiler here, so check your own work. Don't change anything else."
+    },
+    {
+      "id": "rename-closet-open",
+      "kind": "rename",
+      "type": "/obj/structure/closet",
+      "name": "open",
+      "new": "open_closet",
+      "why": "Has overrides, and the name is a very common word",
+      "prompt": "In this BYOND DM codebase, rename the proc `open` that `/obj/structure/closet` declares to `open_closet`. Rename its overrides on subtypes of `/obj/structure/closet` and every call to it as well, wherever they are in the code. Other types have unrelated procs called `open`: those, and the calls to them, must keep their name. Edit the files directly. There is no compiler here, so check your own work. Don't change anything else."
+    },
+    {
+      "id": "callers-mecha-use_power",
+      "kind": "list",
+      "type": "/obj/mecha",
+      "name": "use_power",
+      "why": "Many calls, and machines have both a proc and a variable with this name",
+      "prompt": "In this BYOND DM codebase, find every line that calls the proc `use_power` that `/obj/mecha` declares, including calls on subtypes of `/obj/mecha`. Write them to a new file called answer.txt in the top folder of the codebase, one per line, as path:line, with paths relative to that folder (for example code/world.dm:12). Leave out the lines that define or override the proc, `..()` calls, and calls to unrelated procs that are also called `use_power`. Don't change any other file."
+    },
+    {
+      "id": "callers-ghostize",
+      "kind": "list",
+      "type": "/mob",
+      "name": "ghostize",
+      "why": "Control: the name is unique, so text search finds the same lines",
+      "prompt": "In this BYOND DM codebase, find every line that calls the proc `ghostize` that `/mob` declares, including calls on subtypes of `/mob`. Write them to a new file called answer.txt in the top folder of the codebase, one per line, as path:line, with paths relative to that folder (for example code/world.dm:12). Leave out the lines that define or override the proc, `..()` calls, and calls to unrelated procs that are also called `ghostize`. Don't change any other file."
+    },
+    {
+      "id": "uses-closet-welded",
+      "kind": "list",
+      "type": "/obj/structure/closet",
+      "name": "welded",
+      "declaration": {
+        "file": "code/game/objects/structures/crates_lockers/closets.dm",
+        "line": "\tvar/welded = 0"
+      },
+      "why": "List every read and write of a variable, when other types have one with that name",
+      "prompt": "In this BYOND DM codebase, find every line that reads or sets the variable `welded` that `/obj/structure/closet` declares, including on subtypes of `/obj/structure/closet`. Write them to a new file called answer.txt in the top folder of the codebase, one per line, as path:line, with paths relative to that folder (for example code/world.dm:12). Leave out the line that declares it, and uses of unrelated variables that are also called `welded`. Don't change any other file.",
+      "by_hand": {
+        "uses": [
+          "code/datums/gamemode/factions/legacy_cult/runes.dm:1108"
+        ],
+        "either": [
+          "code/game/objects/structures/crates_lockers/closets.dm:659"
+        ]
+      }
+    }
+  ]
+}
