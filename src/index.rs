@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use dm::ast::ProcDeclKind;
+use dm::ast::{ProcDeclKind, Term};
 use dm::objtree::*;
 use dm::{FileId, Location, Severity};
 use rusqlite::{Connection, params};
@@ -14,7 +14,7 @@ use rusqlite::{Connection, params};
 use crate::walk;
 
 /// Bump this when the tables change. Older databases then ask to be rebuilt.
-pub const SCHEMA: &str = "1";
+pub const SCHEMA: &str = "3";
 
 const TABLES: &str = "
     create table meta(key text primary key, value text not null) without rowid;
@@ -50,8 +50,28 @@ const TABLES: &str = "
         src integer,                -- the calling proc; null in a var initializer
         src_type integer not null,
         kind text not null,         -- call, global, super, self, new, ref, dynamic
-        name text not null,
+        name text not null,         -- for dynamic: 'call' or 'new', or the name in call(x, 'name')()
         dst integer,                -- null when the target isn't known before it runs
+        recv integer,               -- the declared type it was looked up on
+        file integer,
+        line integer
+    );
+    create table var(
+        id integer primary key,     -- one row for each type that declares it or gives it a value
+        type integer not null,
+        name text not null,
+        declares integer not null,  -- 0 if this type only gives it another starting value
+        of text,                    -- its declared type, like list/obj/item
+        value text,                 -- the starting value, if it is known before anything runs
+        file integer,               -- null for BYOND's built-in variables
+        line integer
+    );
+    create table var_use(
+        src integer,                -- the proc; null in a var initializer
+        src_type integer not null,
+        kind text not null,         -- read, set (=) or change (+=, ++, or an entry of a list)
+        var integer,                -- the declaration; null when the source doesn't tell
+        name text,                  -- only when var is null
         recv integer,               -- the declared type it was looked up on
         file integer,
         line integer
@@ -65,6 +85,9 @@ const INDEXES: &str = "
     create index edge_src on edge(src);
     create index edge_dst on edge(dst);
     create index edge_name on edge(name);
+    create index var_name on var(name);
+    create index var_use_var on var_use(var);
+    create index var_use_name on var_use(name) where name is not null;
 ";
 
 /// Finds the project file from a .dme, a folder that holds one, or a folder inside the project.
@@ -154,7 +177,7 @@ fn build_here(dme: &Path, db: &Path, defines: &[String]) -> Result<()> {
         })
         .collect();
 
-    let edges = walk::walk(&tree);
+    let found = walk::walk(&tree);
 
     if let Some(dir) = db.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -167,7 +190,7 @@ fn build_here(dme: &Path, db: &Path, defines: &[String]) -> Result<()> {
     // With a write-ahead log, a running MCP server keeps reading the old graph until the commit.
     conn.pragma_update(None, "journal_mode", "wal")?;
     let tx = conn.transaction()?;
-    for table in ["meta", "file", "type", "proc", "edge"] {
+    for table in ["meta", "file", "type", "proc", "edge", "var", "var_use"] {
         tx.execute_batch(&format!("drop table if exists {table}"))?;
     }
     tx.execute_batch(TABLES)?;
@@ -239,7 +262,7 @@ fn build_here(dme: &Path, db: &Path, defines: &[String]) -> Result<()> {
         }
 
         let mut add_edge = tx.prepare("insert into edge values(?,?,?,?,?,?,?,?)")?;
-        for edge in &edges {
+        for edge in &found.edges {
             let (file, line) = files.at(edge.location);
             add_edge.execute(params![
                 edge.src.map(|p| proc_ids[&key(p)]),
@@ -248,6 +271,49 @@ fn build_here(dme: &Path, db: &Path, defines: &[String]) -> Result<()> {
                 edge.name,
                 edge.dst.map(|p| proc_ids[&key(p)]),
                 edge.recv.map(|t| t.index().index() as i64),
+                file,
+                line,
+            ])?;
+        }
+
+        let mut var_ids = HashMap::new();
+        let mut add_var = tx.prepare("insert into var values(?,?,?,?,?,?,?,?)")?;
+        for ty in tree.iter_types() {
+            let type_id = ty.index().index();
+            for (name, var) in &ty.get().vars {
+                let id = var_ids.len() as i64 + 1;
+                var_ids.insert((type_id, name.as_str()), id);
+                let (file, line) = files.at(match &var.declaration {
+                    Some(decl) => decl.location,
+                    None => var.value.location,
+                });
+                add_var.execute(params![
+                    id,
+                    type_id as i64,
+                    name.as_str(),
+                    var.declaration.is_some(),
+                    var.declaration.as_ref().map(|decl| {
+                        let path = decl.var_type.type_path.as_slice();
+                        path.iter().map(|part| &**part).collect::<Vec<&str>>().join("/")
+                    }),
+                    start_value(&var.value),
+                    file,
+                    line,
+                ])?;
+            }
+        }
+
+        let mut add_use = tx.prepare("insert into var_use values(?,?,?,?,?,?,?,?)")?;
+        for used in &found.uses {
+            let (file, line) = files.at(used.location);
+            let var = used.on.map(|on| var_ids[&(on.index().index(), used.name)]);
+            add_use.execute(params![
+                used.src.map(|p| proc_ids[&key(p)]),
+                used.src_type.index().index() as i64,
+                used.access.name(),
+                var,
+                var.is_none().then_some(used.name),
+                used.recv.map(|t| t.index().index() as i64),
                 file,
                 line,
             ])?;
@@ -274,6 +340,35 @@ fn build_here(dme: &Path, db: &Path, defines: &[String]) -> Result<()> {
     tx.commit()?;
 
     Ok(())
+}
+
+/// The value a variable starts with, or None if it takes running code to know.
+fn start_value(value: &VarValue) -> Option<String> {
+    if let Some(constant) = &value.constant {
+        return Some(short(&constant.to_string()));
+    }
+    // The parser doesn't work out the values of global and static variables.
+    let Some(expression) = &value.expression else {
+        return Some("null".to_owned());
+    };
+    match expression.as_term()? {
+        Term::Null => Some("null".to_owned()),
+        Term::Int(n) => Some(n.to_string()),
+        Term::Float(n) => Some(n.to_string()),
+        Term::String(text) => Some(short(&format!("{text:?}"))),
+        Term::Resource(path) => Some(short(&format!("'{path}'"))),
+        _ => None,
+    }
+}
+
+/// Cuts a value to what is useful to show.
+fn short(value: &str) -> String {
+    let line = value.lines().next().unwrap_or_default();
+    match line.char_indices().nth(80) {
+        Some((end, _)) => format!("{}...", &line[..end]),
+        None if line.len() < value.trim_end().len() => format!("{line}..."),
+        None => line.to_owned(),
+    }
 }
 
 type ProcKey<'o> = (usize, &'o str, usize);

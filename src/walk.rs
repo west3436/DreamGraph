@@ -1,4 +1,4 @@
-//! Walks every proc body and var initializer, and records who calls what.
+//! Walks every proc body and var initializer, and records who calls what and who uses which variable.
 //!
 //! Adapted from `find_references.rs` in SpacemanDMM's dm-langserver
 //! (Copyright (C) 2017-2026 Tad Hardesty and contributors, GPL-3.0-or-later).
@@ -28,6 +28,10 @@ pub enum Kind {
     /// `call(x, "name")()` or `new some_var()`: only known when it runs.
     Dynamic,
 }
+
+/// The names of dynamic edges that don't have one.
+pub const UNKNOWN_CALL: &str = "call";
+pub const UNKNOWN_NEW: &str = "new";
 
 impl Kind {
     pub const ALL: [Kind; 7] = [
@@ -76,12 +80,54 @@ pub struct Edge<'o> {
     pub location: Location,
 }
 
-pub fn walk(tree: &ObjectTree) -> Vec<Edge<'_>> {
-    let mut edges = Vec::new();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    /// `x = 1`
+    Set,
+    /// `x += 1`, `x++` or `x[key] = 1`
+    Change,
+}
+
+impl Access {
+    pub fn name(self) -> &'static str {
+        match self {
+            Access::Read => "read",
+            Access::Set => "set",
+            Access::Change => "change",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Access> {
+        [Access::Read, Access::Set, Access::Change].into_iter().find(|a| a.name() == name)
+    }
+}
+
+/// A use of a variable of a type, or of a global one. Local variables aren't recorded.
+pub struct VarUse<'o> {
+    pub src_type: TypeRef<'o>,
+    pub src: Option<ProcRef<'o>>,
+    pub access: Access,
+    pub name: &'o str,
+    /// The type that declares it, or None if the source doesn't tell.
+    pub on: Option<TypeRef<'o>>,
+    /// The declared type it was looked up on.
+    pub recv: Option<TypeRef<'o>>,
+    pub location: Location,
+}
+
+#[derive(Default)]
+pub struct Found<'o> {
+    pub edges: Vec<Edge<'o>>,
+    pub uses: Vec<VarUse<'o>>,
+}
+
+pub fn walk(tree: &ObjectTree) -> Found<'_> {
+    let mut found = Found::default();
     for ty in tree.iter_types() {
         for (name, var) in ty.get().vars.iter() {
             if let Some(expr) = &var.value.expression {
-                let mut walk = Walk::new(&mut edges, tree, ty, None);
+                let mut walk = Walk::new(&mut found, tree, ty, None);
                 let hint = ty
                     .get_var_declaration(name)
                     .and_then(|decl| walk.static_type(decl.var_type.type_path.as_slice()).basic());
@@ -90,11 +136,11 @@ pub fn walk(tree: &ObjectTree) -> Vec<Edge<'_>> {
         }
         for proc in ty.iter_self_procs() {
             if let Some(code) = &proc.get().code {
-                Walk::new(&mut edges, tree, ty, Some(proc)).run(proc, code);
+                Walk::new(&mut found, tree, ty, Some(proc)).run(proc, code);
             }
         }
     }
-    edges
+    found
 }
 
 #[derive(Debug, Clone)]
@@ -118,16 +164,18 @@ impl<'o> StaticType<'o> {
 }
 
 struct Walk<'e, 'o> {
-    edges: &'e mut Vec<Edge<'o>>,
+    found: &'e mut Found<'o>,
     tree: &'o ObjectTree,
     ty: TypeRef<'o>,
     proc: Option<ProcRef<'o>>,
     locals: HashMap<&'o str, StaticType<'o>>,
+    /// What each local that was declared so far replaced, to put back when its block ends.
+    replaced: Vec<(&'o str, Option<StaticType<'o>>)>,
 }
 
 impl<'e, 'o> Walk<'e, 'o> {
     fn new(
-        edges: &'e mut Vec<Edge<'o>>,
+        found: &'e mut Found<'o>,
         tree: &'o ObjectTree,
         ty: TypeRef<'o>,
         proc: Option<ProcRef<'o>>,
@@ -142,11 +190,12 @@ impl<'e, 'o> Walk<'e, 'o> {
             locals.insert("src", StaticType::Type(ty));
         }
         Walk {
-            edges,
+            found,
             tree,
             ty,
             proc,
             locals,
+            replaced: Vec::new(),
         }
     }
 
@@ -158,7 +207,7 @@ impl<'e, 'o> Walk<'e, 'o> {
         dst: Option<ProcRef<'o>>,
         recv: Option<TypeRef<'o>>,
     ) {
-        self.edges.push(Edge {
+        self.found.edges.push(Edge {
             src_type: self.ty,
             src: self.proc,
             kind,
@@ -169,21 +218,38 @@ impl<'e, 'o> Walk<'e, 'o> {
         });
     }
 
+    fn declare(&mut self, name: &'o str, ty: StaticType<'o>) {
+        let old = self.locals.insert(name, ty);
+        self.replaced.push((name, old));
+    }
+
+    /// Forgets the locals declared since `replaced` was this long.
+    fn leave(&mut self, scope: usize) {
+        for (name, old) in self.replaced.drain(scope..).rev() {
+            match old {
+                Some(ty) => self.locals.insert(name, ty),
+                None => self.locals.remove(name),
+            };
+        }
+    }
+
     fn run(&mut self, proc: ProcRef<'o>, code: &'o Block) {
         for param in proc.get().parameters.iter() {
             let ty = self.static_type(param.var_type.type_path.as_slice());
             if let Some(expr) = &param.default {
                 self.expression(param.location, expr, ty.basic());
             }
-            self.locals.insert(&param.name, ty);
+            self.declare(&param.name, ty);
         }
         self.block(code);
     }
 
     fn block(&mut self, block: &'o Block) {
+        let scope = self.replaced.len();
         for stmt in block.iter() {
             self.statement(stmt.location, &stmt.elem);
         }
+        self.leave(scope);
     }
 
     fn maybe(&mut self, location: Location, expr: &'o Option<Expression>) {
@@ -193,6 +259,15 @@ impl<'e, 'o> Walk<'e, 'o> {
     }
 
     fn statement(&mut self, location: Location, statement: &'o Statement) {
+        let scope = self.replaced.len();
+        self.parts(location, statement);
+        // `for(var/x in y)` declares x for the loop only; a plain `var/x` lasts until the block ends.
+        if !matches!(statement, Statement::Var(_) | Statement::Vars(_)) {
+            self.leave(scope);
+        }
+    }
+
+    fn parts(&mut self, location: Location, statement: &'o Statement) {
         match statement {
             Statement::Expr(expr) | Statement::Throw(expr) | Statement::Del(expr) => {
                 self.expression(location, expr, None);
@@ -237,20 +312,16 @@ impl<'e, 'o> Walk<'e, 'o> {
                 if let Some(in_list) = &for_list.in_list {
                     self.expression(location, in_list, None);
                 }
-                if let Some(var_type) = &for_list.var_type {
-                    self.local(location, var_type, &for_list.name, None);
-                }
+                self.loop_var(location, &for_list.var_type, &for_list.name);
                 self.block(&for_list.block);
             },
             Statement::ForKeyValue(for_kv) => {
                 if let Some(in_list) = &for_kv.in_list {
                     self.expression(location, in_list, None);
                 }
-                if let Some(var_type) = &for_kv.var_type {
-                    self.local(location, var_type, &for_kv.key, None);
-                }
+                self.loop_var(location, &for_kv.var_type, &for_kv.key);
                 // The value in `for(var/k, v in L)` has no type in DM.
-                self.locals.insert(&for_kv.value, StaticType::None);
+                self.declare(&for_kv.value, StaticType::None);
                 self.block(&for_kv.block);
             },
             Statement::ForRange(for_range) => {
@@ -264,6 +335,7 @@ impl<'e, 'o> Walk<'e, 'o> {
                     },
                     None => {
                         self.expression(location, &for_range.start, None);
+                        self.ident(location, &for_range.name, Access::Set);
                     },
                 }
                 self.block(&for_range.block);
@@ -320,7 +392,7 @@ impl<'e, 'o> Walk<'e, 'o> {
                         path = rest;
                     }
                     let ty = self.static_type(path);
-                    self.locals.insert(name, ty);
+                    self.declare(name, ty);
                 }
                 self.block(catch_block);
             },
@@ -343,7 +415,17 @@ impl<'e, 'o> Walk<'e, 'o> {
         if let Some(expr) = value {
             self.expression(location, expr, ty.basic());
         }
-        self.locals.insert(name, ty);
+        self.declare(name, ty);
+    }
+
+    /// The variable of `for(var/x in y)`, or of `for(x in y)`, which sets one that exists.
+    fn loop_var(&mut self, location: Location, var_type: &'o Option<VarType>, name: &'o str) {
+        match var_type {
+            Some(var_type) => self.local(location, var_type, name, None),
+            None => {
+                self.ident(location, name, Access::Set);
+            },
+        }
     }
 
     /// `hint` is the type a bare `new` would create here.
@@ -353,10 +435,38 @@ impl<'e, 'o> Walk<'e, 'o> {
         expression: &'o Expression,
         hint: Option<TypeRef<'o>>,
     ) -> StaticType<'o> {
+        self.expression_for(location, expression, hint, Access::Read)
+    }
+
+    /// `access` is what happens to the value: `x.y = 1` sets y, and only reads x.
+    fn expression_for(
+        &mut self,
+        location: Location,
+        expression: &'o Expression,
+        hint: Option<TypeRef<'o>>,
+        access: Access,
+    ) -> StaticType<'o> {
         match expression {
             Expression::Base { term, follow } => {
+                // What happens to the part that comes before `follow[next]`.
+                let access = |next: usize| {
+                    let rest = &follow[next..];
+                    let indexes = rest.iter().take_while(|f| matches!(f.elem, Follow::Index(..)));
+                    let indexes = indexes.count();
+                    match rest.get(indexes).map(|f| &f.elem) {
+                        None if indexes == 0 || access == Access::Read => access,
+                        None => Access::Change,
+                        Some(Follow::Unary(
+                            UnaryOp::PreIncr
+                            | UnaryOp::PostIncr
+                            | UnaryOp::PreDecr
+                            | UnaryOp::PostDecr,
+                        )) => Access::Change,
+                        Some(_) => Access::Read,
+                    }
+                };
                 let hint = if follow.is_empty() { hint } else { None };
-                let mut ty = self.term(term.location, &term.elem, hint);
+                let mut ty = self.term(term.location, &term.elem, hint, access(0));
                 // `/obj/item::foo()` looks foo up on the path itself.
                 if let (Term::Prefab(prefab), Some(first)) = (&term.elem, follow.first())
                     && matches!(first.elem, Follow::StaticField(_) | Follow::ProcReference(_))
@@ -365,8 +475,27 @@ impl<'e, 'o> Walk<'e, 'o> {
                 {
                     ty = StaticType::Type(on);
                 }
-                for each in follow.iter() {
-                    ty = self.follow(each.location, ty, &each.elem);
+                // The object that `vars` belongs to, right after `x.vars`.
+                let mut vars_of = match &term.elem {
+                    Term::Ident(name) if &**name == "vars" => StaticType::Type(self.ty),
+                    _ => StaticType::None,
+                };
+                for (i, each) in follow.iter().enumerate() {
+                    // x.vars["y"]
+                    if let Follow::Index(_, key) = &each.elem
+                        && let Some(Term::String(name)) = key.as_term()
+                        && let before = i.checked_sub(1).map(|i| &follow[i].elem)
+                        && match before {
+                            None => matches!(&term.elem, Term::Ident(name) if &**name == "vars"),
+                            Some(before) => is_vars(before),
+                        }
+                    {
+                        self.field(each.location, vars_of.basic(), name, access(i + 1));
+                    }
+                    if is_vars(&each.elem) {
+                        vars_of = ty.clone();
+                    }
+                    ty = self.follow(each.location, ty, &each.elem, access(i + 1));
                 }
                 ty
             },
@@ -377,8 +506,12 @@ impl<'e, 'o> Walk<'e, 'o> {
                 self.expression(location, rhs, hint);
                 StaticType::None
             },
-            Expression::AssignOp { lhs, rhs, .. } => {
-                let lhs = self.expression(location, lhs, None);
+            Expression::AssignOp { op, lhs, rhs } => {
+                let access = match op {
+                    AssignOp::Assign | AssignOp::AssignInto => Access::Set,
+                    _ => Access::Change,
+                };
+                let lhs = self.expression_for(location, lhs, None, access);
                 self.expression(location, rhs, lhs.basic())
             },
             Expression::TernaryOp { cond, if_, else_ } => {
@@ -390,16 +523,41 @@ impl<'e, 'o> Walk<'e, 'o> {
         }
     }
 
-    fn ident(&mut self, name: &str) -> StaticType<'o> {
+    fn ident(&mut self, location: Location, name: &'o str, access: Access) -> StaticType<'o> {
         if let Some(ty) = self.locals.get(name) {
             return ty.clone();
         }
-        self.field(self.ty, name)
+        // `.` is the return value.
+        if name == "." {
+            return StaticType::None;
+        }
+        let root = self.tree.root();
+        let on = match declared(self.ty, name) {
+            None if declared(root, name).is_some() => root,
+            _ => self.ty,
+        };
+        self.field(location, Some(on), name, access)
     }
 
-    fn field(&mut self, on: TypeRef<'o>, name: &str) -> StaticType<'o> {
-        match on.get_var_declaration(name) {
-            Some(decl) => self.static_type(decl.var_type.type_path.as_slice()),
+    fn field(
+        &mut self,
+        location: Location,
+        recv: Option<TypeRef<'o>>,
+        name: &'o str,
+        access: Access,
+    ) -> StaticType<'o> {
+        let found = recv.and_then(|recv| declared(recv, name));
+        self.found.uses.push(VarUse {
+            src_type: self.ty,
+            src: self.proc,
+            access,
+            name,
+            on: found.map(|(on, _)| on),
+            recv,
+            location,
+        });
+        match found {
+            Some((_, decl)) => self.static_type(decl.var_type.type_path.as_slice()),
             None => StaticType::None,
         }
     }
@@ -409,6 +567,7 @@ impl<'e, 'o> Walk<'e, 'o> {
         location: Location,
         term: &'o Term,
         hint: Option<TypeRef<'o>>,
+        access: Access,
     ) -> StaticType<'o> {
         match term {
             Term::Null
@@ -421,7 +580,7 @@ impl<'e, 'o> Walk<'e, 'o> {
             | Term::__PROC__ => {},
             Term::__IMPLIED_TYPE__ => return hint.map_or(StaticType::None, StaticType::Type),
 
-            Term::Expr(expr) => return self.expression(location, expr, hint),
+            Term::Expr(expr) => return self.expression_for(location, expr, hint, access),
             Term::Prefab(prefab) => {
                 self.prefab(location, prefab);
             },
@@ -430,8 +589,10 @@ impl<'e, 'o> Walk<'e, 'o> {
                     self.maybe(location, expr);
                 }
             },
-            Term::Ident(name) => return self.ident(name),
-            Term::GlobalIdent(name) => return self.field(self.tree.root(), name),
+            Term::Ident(name) => return self.ident(location, name, access),
+            Term::GlobalIdent(name) => {
+                return self.field(location, Some(self.tree.root()), name, access);
+            },
 
             Term::Call(name, args) => {
                 let dst = self
@@ -460,7 +621,12 @@ impl<'e, 'o> Walk<'e, 'o> {
                 self.arguments(location, args);
             },
             Term::DynamicCall(target, args) => {
-                self.edge(location, Kind::Dynamic, "call", None, None);
+                // `call(x, "foo")()` at least gives the name.
+                let name = match target.last().and_then(Expression::as_term) {
+                    Some(Term::String(name)) => name.rsplit('/').next().unwrap_or(name),
+                    _ => UNKNOWN_CALL,
+                };
+                self.edge(location, Kind::Dynamic, name, None, None);
                 self.arguments(location, target);
                 self.arguments(location, args);
             },
@@ -481,8 +647,13 @@ impl<'e, 'o> Walk<'e, 'o> {
                 let ty = self.prefab(location, prefab);
                 return self.new_object(location, ty, args);
             },
-            Term::NewMiniExpr { args, .. } => {
-                self.edge(location, Kind::Dynamic, "new", None, None);
+            // `new x.y()`, where y holds the type.
+            Term::NewMiniExpr { expr, args } => {
+                let mut ty = self.ident(location, &expr.ident, Access::Read);
+                for field in expr.fields.iter() {
+                    ty = self.field(location, ty.basic(), &field.ident, Access::Read);
+                }
+                self.edge(location, Kind::Dynamic, UNKNOWN_NEW, None, None);
                 if let Some(args) = args {
                     self.arguments(location, args);
                 }
@@ -542,7 +713,7 @@ impl<'e, 'o> Walk<'e, 'o> {
             NavigatePathResult::Type(ty) | NavigatePathResult::ProcGroup(ty, _) => ty,
         };
         for (key, expr) in prefab.vars.iter() {
-            let hint = self.field(on, key).basic();
+            let hint = self.field(location, Some(on), key, Access::Set).basic();
             self.expression(location, expr, hint);
         }
         Some(on)
@@ -572,6 +743,7 @@ impl<'e, 'o> Walk<'e, 'o> {
         location: Location,
         lhs: StaticType<'o>,
         rhs: &'o Follow,
+        access: Access,
     ) -> StaticType<'o> {
         match rhs {
             Follow::Unary(_) => StaticType::None,
@@ -582,9 +754,8 @@ impl<'e, 'o> Walk<'e, 'o> {
                     _ => StaticType::None,
                 }
             },
-            Follow::Field(_, name) | Follow::StaticField(name) => match lhs.basic() {
-                Some(on) => self.field(on, name),
-                None => StaticType::None,
+            Follow::Field(_, name) | Follow::StaticField(name) => {
+                self.field(location, lhs.basic(), name, access)
             },
             Follow::Call(_, name, args) => {
                 self.member(location, Kind::Call, &lhs, name);
@@ -656,4 +827,25 @@ impl<'e, 'o> Walk<'e, 'o> {
             },
         }
     }
+}
+
+fn is_vars(follow: &Follow) -> bool {
+    matches!(follow, Follow::Field(_, name) if &**name == "vars")
+}
+
+/// Finds a variable and the type that declares it. Objects don't have the global ones.
+fn declared<'o>(on: TypeRef<'o>, name: &str) -> Option<(TypeRef<'o>, &'o VarDeclaration)> {
+    let mut current = Some(on);
+    while let Some(ty) = current {
+        if ty.is_root() && !on.is_root() {
+            return None;
+        }
+        if let Some(var) = ty.get().vars.get(name)
+            && let Some(decl) = &var.declaration
+        {
+            return Some((ty, decl));
+        }
+        current = ty.parent_type();
+    }
+    None
 }

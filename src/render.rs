@@ -1,10 +1,13 @@
 //! Answers as text. The command line and the MCP server both print these.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
-use crate::graph::{Edge, Found, Graph, ProcId};
-use crate::walk::Kind;
+use anyhow::Result;
+
+use crate::graph::{Edge, Found, Graph, ProcId, TypeId};
+use crate::vars::{self, Vars};
+use crate::walk::{Access, Kind, UNKNOWN_NEW};
 
 fn count(n: usize, one: &str) -> String {
     match n {
@@ -28,11 +31,13 @@ fn more(out: &mut String, total: usize, shown: usize) {
     }
 }
 
-pub fn search(graph: &Graph, text: &str, limit: usize) -> String {
+pub fn search(graph: &Graph, text: &str, limit: usize) -> Result<String> {
     let (types, procs) = graph.search(text, limit);
+    let lookup = Vars::open(graph)?;
+    let vars = lookup.search(text, limit)?;
     let mut out = String::new();
-    if types.is_empty() && procs.is_empty() {
-        let _ = writeln!(out, "No type or proc has {text:?} in its name.");
+    if types.is_empty() && procs.is_empty() && vars.is_empty() {
+        let _ = writeln!(out, "No type, proc or variable has {text:?} in its name.");
     }
     if !procs.is_empty() {
         let _ = writeln!(out, "Procs:");
@@ -52,7 +57,13 @@ pub fn search(graph: &Graph, text: &str, limit: usize) -> String {
             let _ = writeln!(out, "  {}", graph.type_label(id));
         }
     }
-    out
+    if !vars.is_empty() {
+        let _ = writeln!(out, "Variables:");
+        for var in vars {
+            let _ = writeln!(out, "  {}  {}", lookup.label(&var), lookup.place(&var));
+        }
+    }
+    Ok(out)
 }
 
 pub fn show(graph: &Graph, found: &Found, source: bool) -> String {
@@ -102,6 +113,10 @@ pub fn show(graph: &Graph, found: &Found, source: bool) -> String {
             n => format!(", and possibly {n} more through a parent type"),
         }
     );
+    let unresolved = graph.unresolved(id).len();
+    if unresolved > 0 {
+        let _ = writeln!(out, "{}; callers lists them", unresolved_note(unresolved));
+    }
 
     if source && let Some(file) = proc.file {
         let path = graph.root().join(graph.file(file));
@@ -149,11 +164,89 @@ fn mark(kind: Kind) -> &'static str {
     }
 }
 
-fn caller(graph: &Graph, edge: &Edge) -> String {
-    match edge.src {
+fn caller(graph: &Graph, src: Option<ProcId>, src_type: TypeId) -> String {
+    match src {
         Some(src) => graph.label(src),
-        None => format!("{} var initializer", graph.type_label(edge.src_type)),
+        None => format!("{} var initializer", graph.type_label(src_type)),
     }
+}
+
+/// Places in the code, with one row for each caller under its file.
+#[derive(Default)]
+struct Places {
+    order: Vec<(Option<usize>, String)>,
+    index: HashMap<(Option<usize>, String), usize>,
+    lines: Vec<Vec<usize>>,
+}
+
+impl Places {
+    fn add(&mut self, file: Option<usize>, text: String, line: usize) {
+        let row = (file, text);
+        let at = *self.index.entry(row.clone()).or_insert_with(|| {
+            self.order.push(row);
+            self.lines.push(Vec::new());
+            self.order.len() - 1
+        });
+        self.lines[at].push(line);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    fn print(&self, out: &mut String, graph: &Graph, limit: usize) {
+        let mut last = None;
+        for (at, (file, text)) in self.order.iter().enumerate().take(limit) {
+            if at == 0 || last != *file {
+                last = *file;
+                let _ = writeln!(out, "{}", file.map_or("(unknown file)", |f| graph.file(f)));
+            }
+            let _ = writeln!(out, "  {}  {text}", lines(&self.lines[at]));
+        }
+        more(out, self.order.len(), limit);
+    }
+}
+
+fn unresolved_note(n: usize) -> String {
+    match n {
+        1 => "1 more call may or may not be to this one".to_owned(),
+        n => format!("{n} more calls may or may not be to this one"),
+    }
+}
+
+/// Why a call has no known target.
+fn unknown(graph: &Graph, edge: &Edge) -> String {
+    match (edge.kind, edge.recv) {
+        (Kind::Dynamic, _) if edge.name == UNKNOWN_NEW => {
+            "new on a type only known when it runs".to_owned()
+        },
+        (Kind::Dynamic, _) if edge.is_nameless() => {
+            "call()() on a proc only known when it runs".to_owned()
+        },
+        (Kind::Dynamic, _) => format!("{}, named in a string for call()()", edge.name),
+        (Kind::Super, _) => "..() with no parent definition".to_owned(),
+        (_, Some(recv)) => format!("{}, which {} doesn't have", edge.name, graph.type_label(recv)),
+        (_, None) => format!("{} on something with no declared type", edge.name),
+    }
+}
+
+/// What the graph can't rule out when it finds no use of a proc.
+fn doubts(graph: &Graph, id: ProcId) -> String {
+    let mut out = String::new();
+    let top = &graph.procs[graph.top(id)];
+    if top.file.is_none() {
+        out += "It overrides one of BYOND's own procs, so BYOND may run it.\n";
+    } else if top.declares.as_deref() == Some("verb") {
+        out += "It is a verb, so players may run it.\n";
+    }
+    let nameless = graph.edges.iter().filter(|e| e.is_nameless()).count();
+    let _ = writeln!(
+        out,
+        "That doesn't prove it is unused. The graph can't see calls that pick the proc while they run \
+         ({nameless} in this project), code behind an #ifdef that is off, or anything outside the DM \
+         code. Search for the name as text too."
+    );
+    out
 }
 
 pub fn callers(
@@ -165,64 +258,179 @@ pub fn callers(
 ) -> String {
     let mut out = header(graph, found);
 
-    // One row for each caller, under its file.
-    type Row<'a> = (Option<usize>, String, &'static str, Option<&'a str>);
-    let mut order: Vec<Row> = Vec::new();
-    let mut rows: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    let mut index = std::collections::HashMap::new();
+    let mut places = Places::default();
     let (mut sure, mut possible) = (0, 0);
     for used in graph.uses(found.id) {
         let edge = &graph.edges[used.edge];
-        if used.possible && direct || within.is_some_and(|w| !graph.is_within(edge, w)) {
+        if used.possible && direct || within.is_some_and(|w| !graph.is_within(edge.src_type, edge.file, w)) {
             continue;
         }
         match used.possible {
             true => possible += 1,
             false => sure += 1,
         }
-        let through = used
-            .possible
-            .then(|| edge.recv.map(|t| graph.type_label(t)))
-            .flatten();
-        let row = (edge.file, caller(graph, edge), mark(edge.kind), through);
-        let at = *index.entry(row.clone()).or_insert_with(|| {
-            order.push(row);
-            order.len() - 1
-        });
-        rows.entry(at).or_default().push(edge.line);
+        let through = match (used.possible, edge.recv) {
+            (true, Some(recv)) => format!("  ~ on {}", graph.type_label(recv)),
+            _ => String::new(),
+        };
+        let caller = caller(graph, edge.src, edge.src_type);
+        places.add(edge.file, format!("{caller}{}{through}", mark(edge.kind)), edge.line);
+    }
+
+    let mut unresolved = graph.unresolved(found.id);
+    unresolved.retain(|edge| within.is_none_or(|w| graph.is_within(edge.src_type, edge.file, w)));
+
+    let place = within.map(|w| format!(" within {w}")).unwrap_or_default();
+    if places.is_empty() {
+        let _ = writeln!(out, "Nothing uses it{place}.");
+        if within.is_none() {
+            out += &doubts(graph, found.id);
+        }
+    } else {
+        let _ = write!(out, "Used in {}{place}", count(sure, "place"));
+        if possible > 0 {
+            let _ = write!(
+                out,
+                ", and possibly {possible} more that call it on a parent type (marked ~)"
+            );
+        }
+        out.push('\n');
+    }
+
+    places.print(&mut out, graph, limit);
+
+    if !unresolved.is_empty() {
+        let _ = writeln!(out, "{}:", unresolved_note(unresolved.len()));
+        for edge in unresolved.iter().take(limit) {
+            let file = edge.file.map_or("(unknown file)", |f| graph.file(f));
+            let (caller, why) = (caller(graph, edge.src, edge.src_type), unknown(graph, edge));
+            let _ = writeln!(out, "  {file}:{}  {caller}  {why}", edge.line);
+        }
+        more(&mut out, unresolved.len(), limit);
+    }
+    out
+}
+
+pub fn uses(
+    graph: &Graph,
+    name: &str,
+    within: Option<&str>,
+    changes: bool,
+    limit: usize,
+) -> Result<String> {
+    let lookup = Vars::open(graph)?;
+    let found = lookup.find(name)?;
+    let var = &found.var;
+    let mut out = String::new();
+    if found.on != var.ty {
+        let _ = writeln!(out, "{} inherits it from:", graph.type_label(found.on));
+    }
+    let _ = writeln!(out, "{}  {}", lookup.label(var), lookup.place(var));
+    let of = match var.of.as_str() {
+        "" => String::new(),
+        of => format!("Declared as /{of}. "),
+    };
+    let value = |var: &vars::Var| match &var.value {
+        Some(value) => value.clone(),
+        None => "something only known when it runs".to_owned(),
+    };
+    let (own, others) = lookup.other_values(&found)?;
+    let _ = match &own {
+        None => writeln!(out, "{of}Starts as {}", value(var)),
+        Some(own) => {
+            let (ty, place) = (graph.type_label(own.ty), lookup.place(own));
+            writeln!(out, "{of}Starts as {}, set on {ty}  {place}", value(own))
+        },
+    };
+    if !others.is_empty() {
+        let _ = writeln!(out, "Also given a starting value on {}:", count(others.len(), "type"));
+        for other in others.iter().take(10) {
+            let (ty, value, place) = (graph.type_label(other.ty), value(other), lookup.place(other));
+            let _ = writeln!(out, "  {ty}  {value}  {place}");
+        }
+        more(&mut out, others.len(), 10);
+    }
+
+    let wanted = |used: &vars::Use| {
+        (!changes || used.access != Access::Read)
+            && within.is_none_or(|w| graph.is_within(used.src_type, used.file, w))
+    };
+    let verb = |access: Access| match access {
+        Access::Read => "",
+        Access::Set => "  sets it",
+        Access::Change => "  changes it",
+    };
+    let mut places = Places::default();
+    let (mut reads, mut sets, mut possible) = (0, 0, 0);
+    for used in lookup.uses_of(&found)?.iter().filter(|u| wanted(u)) {
+        let through = match used.recv {
+            Some(recv) if !graph.is_subtype(recv, found.on) => {
+                possible += 1;
+                format!("  ~ on {}", graph.type_label(recv))
+            },
+            _ => {
+                match used.access {
+                    Access::Read => reads += 1,
+                    _ => sets += 1,
+                }
+                String::new()
+            },
+        };
+        let caller = caller(graph, used.src, used.src_type);
+        places.add(used.file, format!("{caller}{}{through}", verb(used.access)), used.line);
     }
 
     let place = within.map(|w| format!(" within {w}")).unwrap_or_default();
-    if order.is_empty() {
-        let _ = writeln!(out, "Nothing uses it{place}.");
-        return out;
+    match (places.is_empty(), changes) {
+        (true, true) => {
+            let _ = writeln!(out, "No code sets or changes it{place}.");
+        },
+        (true, false) => {
+            let _ = writeln!(out, "No code uses it{place}.");
+        },
+        (false, _) => {
+            let _ = write!(out, "Set or changed in {}", count(sets, "place"));
+            if !changes {
+                let _ = write!(out, ", read in {reads}");
+            }
+            out += &place;
+            if possible > 0 {
+                let _ = write!(out, ", and possibly {possible} more on a parent type (marked ~)");
+            }
+            out.push('\n');
+        },
     }
-    let _ = write!(out, "Used in {}{place}", count(sure, "place"));
-    if possible > 0 {
-        let _ = write!(
-            out,
-            ", and possibly {possible} more that call it on a parent type (marked ~)"
-        );
+    if places.is_empty() && within.is_none() {
+        out += "That isn't proof: maps can set it, and the graph can't see code behind an #ifdef that is off, \
+                or a name put together while it runs. Search for the name as text too.\n";
     }
-    out.push('\n');
+    places.print(&mut out, graph, limit);
 
-    let mut file = None;
-    for (at, (in_file, name, mark, through)) in order.iter().enumerate().take(limit) {
-        if at == 0 || file != *in_file {
-            file = *in_file;
-            let _ = writeln!(out, "{}", file.map_or("(unknown file)", |f| graph.file(f)));
+    let mut unresolved = lookup.unresolved(&found)?;
+    unresolved.retain(wanted);
+    if !unresolved.is_empty() {
+        let _ = match unresolved.len() {
+            1 => writeln!(out, "1 more use of this name may or may not be of this one:"),
+            n => writeln!(out, "{n} more uses of this name may or may not be of this one:"),
+        };
+        for used in unresolved.iter().take(limit) {
+            let file = used.file.map_or("(unknown file)", |f| graph.file(f));
+            let caller = caller(graph, used.src, used.src_type);
+            let on = match used.recv {
+                Some(recv) => format!("on {}, which doesn't have it", graph.type_label(recv)),
+                None => "on something with no declared type".to_owned(),
+            };
+            let _ = writeln!(out, "  {file}:{}  {caller}{}  {on}", used.line, verb(used.access));
         }
-        let through = through.map(|t| format!("  ~ on {t}")).unwrap_or_default();
-        let _ = writeln!(out, "  {}  {name}{mark}{through}", lines(&rows[&at]));
+        more(&mut out, unresolved.len(), limit);
     }
-    more(&mut out, order.len(), limit);
-    out
+    Ok(out)
 }
 
 pub fn callees(graph: &Graph, found: &Found, builtins: bool, limit: usize) -> String {
     let mut out = header(graph, found);
     let mut order: Vec<String> = Vec::new();
-    let mut at_lines: std::collections::HashMap<String, Vec<usize>> = Default::default();
+    let mut at_lines: HashMap<String, Vec<usize>> = Default::default();
     let mut hidden = 0;
     for edge in graph.edges_from(found.id) {
         let text = match edge.dst {
@@ -238,19 +446,7 @@ pub fn callees(graph: &Graph, found: &Found, builtins: bool, limit: usize) -> St
                 let mark = mark(edge.kind);
                 format!("{}  {}{mark}{others}", graph.label(dst), graph.place(dst))
             },
-            None => match (edge.kind, edge.recv) {
-                (Kind::Dynamic, _) if edge.name == "new" => {
-                    "new on a type only known when it runs".to_owned()
-                },
-                (Kind::Dynamic, _) => "call()() on a proc only known when it runs".to_owned(),
-                (Kind::Super, _) => "..() with no parent definition".to_owned(),
-                (_, Some(recv)) => format!(
-                    "{}, which {} doesn't have",
-                    edge.name,
-                    graph.type_label(recv)
-                ),
-                (_, None) => format!("{} on something with no declared type", edge.name),
-            },
+            None => unknown(graph, edge),
         };
         at_lines.entry(text.clone()).or_default().push(edge.line);
         if !order.contains(&text) {
@@ -280,6 +476,13 @@ pub fn impact(graph: &Graph, found: &Found, depth: usize, limit: usize) -> Strin
     let sure: usize = levels.iter().map(|l| l.sure).sum();
     if total == 0 {
         let _ = writeln!(out, "No proc calls it.");
+        out += &doubts(graph, found.id);
+    }
+    let unresolved = graph.unresolved(found.id).len();
+    if unresolved > 0 {
+        let _ = writeln!(out, "{}; callers lists them", unresolved_note(unresolved));
+    }
+    if total == 0 {
         return out;
     }
     let _ = writeln!(
@@ -330,14 +533,16 @@ fn folder(graph: &Graph, id: ProcId) -> String {
     }
 }
 
-pub fn status(graph: &Graph) -> String {
+pub fn status(graph: &Graph) -> Result<String> {
+    let (vars, uses) = Vars::open(graph)?.counts()?;
     let unresolved = graph.edges.iter().filter(|e| e.is_unresolved()).count();
     let defines = match graph.defines.is_empty() {
         true => "none".to_owned(),
         false => graph.defines.join(", "),
     };
-    format!(
+    Ok(format!(
         "{}\n{} files, {} types, {} proc definitions, {} calls and references\n\
+         {vars} variables, used in {uses} places\n\
          Calls to something the source doesn't tell: {unresolved}\n\
          Extra defines: {defines}\n",
         graph.dme.display(),
@@ -345,7 +550,7 @@ pub fn status(graph: &Graph) -> String {
         graph.types.len(),
         graph.procs.len(),
         graph.edges.len(),
-    )
+    ))
 }
 
 /// Says what may be missing, if the parser didn't understand all of the source.
@@ -354,7 +559,7 @@ pub fn errors(graph: &Graph) -> Option<String> {
         return None;
     }
     let mut out = format!(
-        "Note: the parser reported {}, so calls near them may be missing:\n",
+        "Note: the parser reported {}, so calls and uses near them may be missing:\n",
         count(graph.errors.len(), "error")
     );
     for error in graph.errors.iter().take(5) {

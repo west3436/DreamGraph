@@ -7,7 +7,7 @@ use anyhow::{Context as _, Result, bail};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::index::{self, SCHEMA, stamp};
-use crate::walk::Kind;
+use crate::walk::{Kind, UNKNOWN_CALL, UNKNOWN_NEW};
 
 pub type ProcId = usize;
 pub type TypeId = usize;
@@ -19,7 +19,7 @@ struct File {
 
 pub struct Type {
     pub path: String,
-    parent: Option<TypeId>,
+    pub parent: Option<TypeId>,
     lo: i64,
     hi: i64,
 }
@@ -53,11 +53,17 @@ impl Edge {
     pub fn is_unresolved(&self) -> bool {
         self.dst.is_none() && matches!(self.kind, Kind::Call | Kind::Ref | Kind::Global)
     }
+
+    /// A call whose proc isn't even named, like `call(x, name)()`.
+    pub fn is_nameless(&self) -> bool {
+        self.kind == Kind::Dynamic && self.name == UNKNOWN_CALL
+    }
 }
 
 pub struct Graph {
     /// When it was built, in milliseconds since 1970.
     pub built: String,
+    pub db: PathBuf,
     pub dme: PathBuf,
     pub defines: Vec<String>,
     /// What the parser couldn't make sense of.
@@ -73,6 +79,8 @@ pub struct Graph {
     edges_to: Vec<Vec<usize>>,
     /// The edges that may run an override, by the name of the proc.
     dispatched: HashMap<String, Vec<usize>>,
+    /// The edges that have a name but no known target.
+    unresolved: HashMap<String, Vec<usize>>,
 }
 
 /// A use of a proc.
@@ -95,7 +103,7 @@ pub struct Found {
     pub note: Option<String>,
 }
 
-fn open(db: &Path) -> Result<Connection> {
+pub fn open(db: &Path) -> Result<Connection> {
     if !db.is_file() {
         bail!("there is no graph at {}", db.display());
     }
@@ -105,7 +113,7 @@ fn open(db: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-fn meta(conn: &Connection, key: &str) -> Result<String> {
+pub fn meta(conn: &Connection, key: &str) -> Result<String> {
     conn.query_row("select value from meta where key = ?", [key], |r| r.get(0))
         .with_context(|| format!("the graph has no {key}"))
 }
@@ -216,6 +224,7 @@ impl Graph {
 
         let mut graph = Graph {
             built: meta(&conn, "built")?,
+            db: db.to_owned(),
             dme: PathBuf::from(meta(&conn, "dme")?),
             defines: serde_json::from_str(&meta(&conn, "defines")?)?,
             errors: serde_json::from_str(&meta(&conn, "errors")?)?,
@@ -225,6 +234,7 @@ impl Graph {
             edges_from: vec![Vec::new(); procs.len()],
             edges_to: vec![Vec::new(); procs.len()],
             dispatched: HashMap::new(),
+            unresolved: HashMap::new(),
             files,
             types,
             procs,
@@ -246,6 +256,10 @@ impl Graph {
                 if edge.kind.dispatches() && edge.recv.is_some() {
                     push(&mut graph.dispatched, &edge.name, id);
                 }
+            } else if edge.is_unresolved()
+                || edge.kind == Kind::Dynamic && !matches!(&*edge.name, UNKNOWN_CALL | UNKNOWN_NEW)
+            {
+                push(&mut graph.unresolved, &edge.name, id);
             }
         }
         Ok(graph)
@@ -298,12 +312,22 @@ impl Graph {
         }
     }
 
-    fn is_subtype(&self, ty: TypeId, of: TypeId) -> bool {
+    pub fn is_subtype(&self, ty: TypeId, of: TypeId) -> bool {
         (self.types[of].lo..=self.types[of].hi).contains(&self.types[ty].lo)
     }
 
     fn named(&self, name: &str) -> &[ProcId] {
         self.procs_by_name.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn type_named(&self, path: &str) -> Result<TypeId> {
+        if let Some(&ty) = self.type_by_path.get(path) {
+            return Ok(ty);
+        }
+        let last = &path[path.rfind('/').unwrap_or(0)..];
+        let paths = self.types.iter().map(|t| t.path.as_str());
+        let similar: Vec<&str> = paths.filter(|p| p.ends_with(last)).take(10).collect();
+        bail!("there is no type {path}{}", did_you_mean(&similar));
     }
 
     /// Finds a proc from `/mob/living/death`, `/mob/living/proc/death`, `/proc/foo` or `death`.
@@ -328,17 +352,7 @@ impl Graph {
             return self.find_bare(name, def);
         }
         let ty_path: String = parts.iter().flat_map(|p| ["/", p]).collect();
-        let Some(&ty) = self.type_by_path.get(&ty_path) else {
-            let last = format!("/{}", parts.last().unwrap_or(&""));
-            let similar: Vec<&str> = self
-                .types
-                .iter()
-                .map(|t| t.path.as_str())
-                .filter(|p| p.ends_with(&last))
-                .take(10)
-                .collect();
-            bail!("there is no type {ty_path}{}", did_you_mean(&similar));
-        };
+        let ty = self.type_named(&ty_path)?;
 
         let mut on = Some(ty);
         while let Some(current) = on {
@@ -357,13 +371,12 @@ impl Graph {
         }
 
         let tops: Vec<String> = self.tops(name).iter().map(|&id| self.label(id)).collect();
-        let tops: Vec<&str> = tops.iter().map(String::as_str).take(10).collect();
         let on = if ty_path.is_empty() {
             "no global proc".to_owned()
         } else {
             format!("{ty_path} has no proc")
         };
-        bail!("{on} named {name}{}", did_you_mean(&tops));
+        bail!("{on} named {name}{}", did_you_mean(&tops[..tops.len().min(10)]));
     }
 
     fn find_bare(&self, name: &str, def: Option<usize>) -> Result<Found> {
@@ -372,7 +385,6 @@ impl Graph {
             [] => {
                 let similar = self.search(name, 10).1;
                 let similar: Vec<String> = similar.iter().map(|&id| self.label(id)).collect();
-                let similar: Vec<&str> = similar.iter().map(String::as_str).collect();
                 bail!("there is no proc named {name}{}", did_you_mean(&similar));
             },
             [id] => self.find(&match def {
@@ -464,6 +476,29 @@ impl Graph {
         uses
     }
 
+    /// Calls to a proc of this name on something whose type the source doesn't tell.
+    pub fn unresolved(&self, id: ProcId) -> Vec<&Edge> {
+        let proc = &self.procs[id];
+        let global = self.types[proc.ty].path.is_empty();
+        let named = self.unresolved.get(&proc.name).map_or(&[][..], Vec::as_slice);
+        let mut edges: Vec<&Edge> = named
+            .iter()
+            .map(|&edge| &self.edges[edge])
+            // `x:foo()` can't reach a global proc.
+            .filter(|edge| !global || edge.kind == Kind::Dynamic)
+            .collect();
+        edges.sort_by_key(|edge| (edge.file.map(|f| self.file(f)), edge.line));
+        edges
+    }
+
+    /// The definition that the others of its line override.
+    pub fn top(&self, mut id: ProcId) -> ProcId {
+        while let Some(parent) = self.procs[id].parent {
+            id = parent;
+        }
+        id
+    }
+
     pub fn edges_from(&self, id: ProcId) -> impl Iterator<Item = &Edge> {
         self.edges_from[id].iter().map(|&edge| &self.edges[edge])
     }
@@ -553,15 +588,15 @@ impl Graph {
     }
 
     /// Whether code is under a type (`/mob/living`) or a folder or file (`code/modules/mob`).
-    pub fn is_within(&self, edge: &Edge, within: &str) -> bool {
+    pub fn is_within(&self, src_type: TypeId, file: Option<usize>, within: &str) -> bool {
         if within.starts_with('/') {
             let within = within.trim_end_matches('/');
-            let path = &self.types[edge.src_type].path;
+            let path = &self.types[src_type].path;
             path.strip_prefix(within)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         } else {
             let within = within.replace('\\', "/");
-            edge.file.is_some_and(|f| self.file(f).starts_with(&within))
+            file.is_some_and(|f| self.file(f).starts_with(&within))
         }
     }
 }
@@ -575,8 +610,9 @@ fn push(map: &mut HashMap<String, Vec<usize>>, key: &str, value: usize) {
     }
 }
 
-fn did_you_mean(similar: &[&str]) -> String {
-    match similar {
+pub fn did_you_mean<S: AsRef<str>>(similar: &[S]) -> String {
+    let similar: Vec<&str> = similar.iter().map(AsRef::as_ref).collect();
+    match similar[..] {
         [] => String::new(),
         _ => format!(". Did you mean:\n  {}", similar.join("\n  ")),
     }

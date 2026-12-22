@@ -7,23 +7,23 @@ use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 
 use crate::graph::{self, Graph};
-use crate::render;
+use crate::{index, render};
 
 const PROTOCOL: &str = "2025-06-18";
 
-const INSTRUCTIONS: &str = "The call graph of a BYOND DM (DreamMaker) codebase. Use it instead of text \
-search to find what calls a proc, what a proc calls, and what a change could affect: it knows each \
-variable's declared type, follows overrides and ..(), and expands macros. Procs are named like \
-/mob/living/death, or /proc/foo for a global one. It doesn't see calls made by name in a string, such \
-as call(x, \"name\")(), or which handler an event runs. It updates itself when the source changes, so \
-the first answer after an edit takes a few seconds.";
+const INSTRUCTIONS: &str = "What calls what, and what uses which variable, in a BYOND DM (DreamMaker) \
+codebase. Use it instead of text search to find what calls a proc, what a proc calls, what reads or sets \
+a variable, and what a change could affect: it knows each variable's declared type, follows overrides \
+and ..(), and expands macros. Procs are named like /mob/living/death, or /proc/foo for a global one, and \
+variables like /mob/living/health, or /var/foo for a global one. Each answer starts with the folder it is about; when \
+you work in another checkout, such as a git worktree, pass it as project. It doesn't cover \
+defines, maps, TGUI, or which handler an event runs, so use text search for those, and before calling \
+anything unused. It updates itself when the source changes, so the first answer after an edit takes a few \
+seconds.";
 
-pub fn serve(dme: &Path, db: &Path) -> Result<()> {
-    let mut server = Server {
-        dme: dme.to_owned(),
-        db: db.to_owned(),
-        graph: None,
-    };
+/// `start` is the .dme and database to use when a call doesn't name a project, or why there is none.
+pub fn serve(start: Result<(PathBuf, PathBuf)>) -> Result<()> {
+    let mut server = Server { start, graph: None };
     let mut stdout = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
         let line = line?;
@@ -39,8 +39,8 @@ pub fn serve(dme: &Path, db: &Path) -> Result<()> {
 }
 
 struct Server {
-    dme: PathBuf,
-    db: PathBuf,
+    start: Result<(PathBuf, PathBuf)>,
+    /// The graph of the last answer. Another project's is loaded again when it's asked for.
     graph: Option<Graph>,
 }
 
@@ -60,7 +60,7 @@ impl Server {
                 "instructions": INSTRUCTIONS,
             }),
             Some("ping") => json!({}),
-            Some("tools/list") => json!({"tools": tools()}),
+            Some("tools/list") => json!({"tools": tools(self.start.as_ref().ok())}),
             Some("tools/call") => {
                 let name = params["name"].as_str().unwrap_or_default();
                 let (text, failed) = match self.call(name, &params["arguments"]) {
@@ -83,9 +83,9 @@ impl Server {
         let number = |key: &str, default| args[key].as_u64().map_or(default, |n| n as usize);
         let flag = |key: &str| args[key].as_bool().unwrap_or(false);
 
-        let graph = self.graph()?;
-        let mut out = match tool {
-            "search" => render::search(graph, text("text")?, number("limit", 20)),
+        let graph = self.graph(args["project"].as_str())?;
+        let answer = match tool {
+            "search" => render::search(graph, text("text")?, number("limit", 20))?,
             "show" => render::show(graph, &graph.find(text("proc")?)?, flag("source")),
             "callers" => render::callers(
                 graph,
@@ -94,6 +94,13 @@ impl Server {
                 flag("direct"),
                 number("limit", 60),
             ),
+            "uses" => render::uses(
+                graph,
+                text("var")?,
+                args["within"].as_str(),
+                flag("changes"),
+                number("limit", 60),
+            )?,
             "callees" => render::callees(
                 graph,
                 &graph.find(text("proc")?)?,
@@ -106,9 +113,10 @@ impl Server {
                 number("depth", 2).clamp(1, 10),
                 number("limit", 15),
             ),
-            "status" => render::status(graph),
+            "status" => render::status(graph)?,
             _ => bail!("there is no tool named {tool}"),
         };
+        let mut out = format!("In {}:\n{answer}", graph.root().display());
         if let Some(note) = render::errors(graph) {
             out += "\n";
             out += &note;
@@ -116,8 +124,21 @@ impl Server {
         Ok(out)
     }
 
-    fn graph(&mut self) -> Result<&Graph> {
-        let graph = graph::fresh(&self.dme, &self.db, self.graph.take())?;
+    fn graph(&mut self, project: Option<&str>) -> Result<&Graph> {
+        let (dme, db) = match (project, &self.start) {
+            (Some(project), start) => {
+                let dme = index::find_dme(Path::new(project))?;
+                match start {
+                    // The database may have been set with --db.
+                    Ok((same, db)) if *same == dme => (dme, db.clone()),
+                    _ => (dme.clone(), index::default_db(&dme)),
+                }
+            },
+            (None, Ok((dme, db))) => (dme.clone(), db.clone()),
+            (None, Err(e)) => bail!("{e:#}. Pass the folder of the codebase as project"),
+        };
+        let loaded = self.graph.take().filter(|graph| graph.dme == dme);
+        let graph = graph::fresh(&dme, &db, loaded)?;
         Ok(self.graph.insert(graph))
     }
 }
@@ -126,13 +147,25 @@ fn error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn tools() -> Value {
+fn tools(start: Option<&(PathBuf, PathBuf)>) -> Value {
+    let project = json!({
+        "type": "string",
+        "description": match start.and_then(|(dme, _)| dme.parent()) {
+            Some(folder) => format!("The folder of the codebase to look in, such as a git worktree. Default: {}", folder.display()),
+            None => "The folder of the codebase to look in.".to_owned(),
+        },
+    });
     let proc = json!({
         "type": "string",
         "description": "Like /mob/living/death, or /proc/foo for a global proc. A bare name works if only one type declares it.",
     });
     let limit = json!({"type": "integer", "description": "How many rows to list."});
-    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
+    let tool = |name: &str, description: &str, mut properties: Value, required: &[&str]| {
+        properties["project"] = project.clone();
+        let mut required = required.to_vec();
+        if start.is_none() {
+            required.push("project");
+        }
         json!({
             "name": name,
             "description": description,
@@ -143,7 +176,7 @@ fn tools() -> Value {
     json!([
         tool(
             "search",
-            "Find DM types and procs by part of their name or path.",
+            "Find DM types, procs and variables by part of their name or path.",
             json!({"text": {"type": "string"}, "limit": limit}),
             &["text"],
         ),
@@ -155,7 +188,7 @@ fn tools() -> Value {
         ),
         tool(
             "callers",
-            "List every place that calls or names a proc, by file and line. Calls on a parent type, which reach it only for some objects, are marked with ~.",
+            "List every place that calls or names a proc, by file and line. Calls on a parent type, which reach it only for some objects, are marked with ~. Calls it can't place are listed last.",
             json!({
                 "proc": proc,
                 "within": {"type": "string", "description": "Only code under this type (/mob/living) or folder (code/modules/mob)."},
@@ -163,6 +196,17 @@ fn tools() -> Value {
                 "limit": limit,
             }),
             &["proc"],
+        ),
+        tool(
+            "uses",
+            "List every place that reads or sets a variable, by file and line, and the types that start with another value. Uses it can't place are listed last.",
+            json!({
+                "var": {"type": "string", "description": "Like /mob/living/health, or /var/foo for a global one. A bare name works if only one type declares it. On a subtype, it leaves out code for other subtypes."},
+                "within": {"type": "string", "description": "Only code under this type (/mob/living) or folder (code/modules/mob)."},
+                "changes": {"type": "boolean", "description": "Leave out the places that only read it."},
+                "limit": limit,
+            }),
+            &["var"],
         ),
         tool(
             "callees",

@@ -83,6 +83,122 @@ fn callers_follow_declared_types_and_overrides() {
 }
 
 #[test]
+fn callers_list_what_they_cannot_place() {
+    let p = Project::new("unresolved");
+    let text = p.run("callers /obj/thing/damage");
+    has(&text, "Used in 4 places");
+    has(&text, "2 more calls may or may not be to this one:");
+    has(&text, "code/global.dm:23  /proc/loose  damage on something with no declared type");
+    has(&text, "code/things.dm:55  /obj/thing/by_string  damage, named in a string for call()()");
+    let within = p.run("callers /obj/thing/damage --within code/global.dm");
+    has(&within, "1 more call may or may not be to this one:");
+    has(&p.run("show damage"), "2 more calls may or may not be to this one; callers lists them");
+    has(&p.run("impact damage"), "2 more calls may or may not be to this one; callers lists them");
+    assert!(!p.run("callers destroy").contains("may or may not"));
+}
+
+#[test]
+fn finding_no_use_is_not_called_proof() {
+    let p = Project::new("unused");
+    for lookup in ["callers", "impact"] {
+        let text = p.run(&format!("{lookup} loose"));
+        assert!(text.contains("That doesn't prove it is unused."), "{text}");
+        assert!(text.contains("(1 in this project)"), "{text}");
+        assert!(!text.contains("BYOND may run it"), "{text}");
+        let click = p.run(&format!("{lookup} /obj/thing/Click"));
+        has(&click, "It overrides one of BYOND's own procs, so BYOND may run it.");
+    }
+    assert!(!p.run("callers announce").contains("prove"));
+}
+
+#[test]
+fn uses_tell_reads_from_changes() {
+    let p = Project::new("uses");
+    let text = p.run("uses /obj/box/welded");
+    has(&text, "/obj/box/var/welded  code/vars.dm:2");
+    has(&text, "Starts as 0");
+    has(&text, "Also given a starting value on 1 type:");
+    has(&text, "/obj/box/crate  1  code/vars.dm:7");
+    has(&text, "Set or changed in 7 places, read in 5");
+    // `src.welded = !src.welded` does both. Line 28 comes after a local of the same name is gone.
+    has(&text, "15, 16, 28  /obj/box/weld");
+    has(&text, "15  /obj/box/weld  sets it");
+    // vars["welded"], new /obj/box/crate{welded = 0} and for(welded in ...).
+    has(&text, "31, 32, 33, 35, 36, 37  /obj/box/crate/pry  sets it");
+    has(&text, "2 more uses of this name may or may not be of this one:");
+    has(&text, "code/vars.dm:34  /obj/box/crate/pry  sets it  on something with no declared type");
+    // `O:welded` on an /obj may be this one, but `M:welded` on a /mob can't be.
+    has(&text, "code/vars.dm:52  /proc/unweld  sets it  on /obj, which doesn't have it");
+    assert!(!text.contains("vars.dm:53"), "{text}");
+    // Another type's variable, and the local.
+    assert!(!text.contains("19") && !text.contains("26, 27"), "{text}");
+
+    let count = p.run("uses /obj/box/count");
+    has(&count, "17, 18  /obj/box/weld  changes it");
+    has(&count, "28  /obj/box/weld");
+    has(&count, "Set or changed in 2 places, read in 1");
+    // `new kind()` reads the type to create.
+    has(&p.run("uses /obj/box/kind"), "48, 49  /obj/box/unpack");
+    let parts = p.run("uses parts");
+    has(&parts, "Declared as /list. Starts as list()");
+    has(&parts, "20, 21  /obj/box/weld  changes it");
+    has(&parts, "22, 23  /obj/box/weld");
+}
+
+#[test]
+fn uses_can_be_narrowed() {
+    let p = Project::new("narrow");
+    let changes = p.run("uses /obj/box/welded --changes");
+    has(&changes, "Set or changed in 7 places");
+    assert!(!changes.contains("28"), "{changes}");
+
+    // A crate isn't a bag, but a box may be one.
+    let bag = p.run("uses /obj/box/bag/welded");
+    has(&bag, "/obj/box/bag inherits it from:");
+    has(&bag, "42  /obj/box/bag/New");
+    has(&bag, "33  /obj/box/crate/pry  sets it");
+    has(&bag, "32, 35  /obj/box/crate/pry  sets it  ~ on /obj/box");
+    assert!(!bag.contains("31"), "{bag}");
+    assert!(!bag.contains("Also given"), "{bag}");
+    // A small crate starts with what the crate sets.
+    let small = p.run("uses /obj/box/crate/small/welded");
+    has(&small, "Starts as 1, set on /obj/box/crate  code/vars.dm:7");
+
+    let within = p.run("uses /obj/box/welded --within /obj/box/bag");
+    has(&within, "Set or changed in 0 places, read in 1 within /obj/box/bag");
+    has(&p.run("uses /obj/box/welded --within code/global.dm"), "No code uses it within code/global.dm.");
+}
+
+#[test]
+fn variables_can_be_found() {
+    let p = Project::new("find_vars");
+    let total = p.run("uses /var/total");
+    has(&total, "Set or changed in 3 places, read in 1");
+    has(&total, "Starts as 0");
+    assert_eq!(
+        p.run("uses total").replace(BUILDING, ""),
+        p.run("uses var/total")
+    );
+    assert_eq!(p.run("uses obj/box/var/list/parts"), p.run("uses parts"));
+
+    let (text, ok) = p.try_run("uses welded");
+    assert!(!ok);
+    has(&text, "/obj/box/var/welded");
+    has(&text, "/obj/valve/var/welded");
+    let (text, ok) = p.try_run("uses /obj/thing/welded");
+    assert!(!ok);
+    has(&text, "/obj/box/var/welded");
+    // An object doesn't have the global ones.
+    assert!(!p.try_run("uses /obj/box/total").1);
+    assert!(!p.try_run("uses /obj/nosuch/welded").1);
+
+    has(&p.run("uses /obj/thing/made"), "No code uses it.");
+    assert!(p.run("uses /obj/thing/made").contains("That isn't proof"));
+    has(&p.run("search weld"), "/obj/valve/var/welded  code/vars.dm:10");
+    has(&p.run("search box/weld"), "/obj/box/weld  code/vars.dm:14");
+}
+
+#[test]
 fn a_replaced_definition_is_only_reached_by_super() {
     let p = Project::new("replaced");
     let first = p.run("callers /obj/thing/fragile/glass/shatter#0");
@@ -190,61 +306,127 @@ fn parser_errors_are_reported() {
     assert!(text.contains("code/global.dm:"), "{text}");
 }
 
+/// An MCP server in a folder.
+struct Server {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    stdout: BufReader<std::process::ChildStdout>,
+}
+
+impl Server {
+    fn start(folder: &Path) -> Server {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_dreamgraph"))
+            .current_dir(folder)
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Server { child, stdin, stdout }
+    }
+
+    fn send(&mut self, message: Value) {
+        writeln!(self.stdin.as_mut().unwrap(), "{message}").unwrap();
+    }
+
+    fn read(&mut self) -> Value {
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn tools(&mut self) -> Vec<Value> {
+        self.send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+        let reply = self.read();
+        assert_eq!(reply["id"], 2);
+        reply["result"]["tools"].as_array().unwrap().clone()
+    }
+
+    /// The answer, and whether the call failed.
+    fn call(&mut self, name: &str, args: Value) -> (String, bool) {
+        self.send(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": name, "arguments": args}}));
+        let result = self.read()["result"].clone();
+        let text = result["content"][0]["text"].as_str().unwrap().to_owned();
+        (text, result["isError"].as_bool().unwrap())
+    }
+
+    fn stop(mut self) {
+        self.stdin = None;
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
 #[test]
 fn mcp() {
     let p = Project::new("mcp");
-    let mut server = p
-        .command()
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut stdin = server.stdin.take().unwrap();
-    let mut stdout = BufReader::new(server.stdout.take().unwrap());
-    let mut send = |message: Value| writeln!(stdin, "{message}").unwrap();
-    let mut read = || {
-        let mut line = String::new();
-        stdout.read_line(&mut line).unwrap();
-        serde_json::from_str::<Value>(&line).unwrap()
-    };
+    let mut server = Server::start(&p.0);
 
-    send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}));
-    let hello = read();
+    server.send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}));
+    let hello = server.read();
     assert_eq!(hello["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(hello["result"]["serverInfo"]["name"], "dreamgraph");
 
     // The notification gets no answer, so the next line is the tool list.
-    send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-    send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
-    let tools = read();
-    assert_eq!(tools["id"], 2);
-    let tools = tools["result"]["tools"].as_array().unwrap().clone();
+    server.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let tools = server.tools();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["search", "show", "callers", "callees", "impact", "status"]);
+    assert_eq!(names, ["search", "show", "callers", "uses", "callees", "impact", "status"]);
+    assert_eq!(tools[2]["inputSchema"]["required"], json!(["proc"]));
 
-    let mut call = |name: &str, args: Value| {
-        send(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": name, "arguments": args}}));
-        let result = read()["result"].clone();
-        let text = result["content"][0]["text"].as_str().unwrap().to_owned();
-        (text, result["isError"].as_bool().unwrap())
-    };
-    let (text, failed) = call("callers", json!({"proc": "announce"}));
+    let (text, failed) = server.call("callers", json!({"proc": "announce"}));
     assert!(!failed, "{text}");
     has(&text, "7  /proc/start");
 
     // An edit while the server runs shows up in the next answer.
     p.append("code/global.dm", "\n/proc/added()\n\tannounce(\"new\")\n");
-    has(&call("callers", json!({"proc": "announce"})).0, "33  /proc/added");
+    has(&server.call("callers", json!({"proc": "announce"})).0, "33  /proc/added");
 
-    let (text, failed) = call("callers", json!({"proc": "nosuch"}));
+    let (text, failed) = server.call("uses", json!({"var": "/obj/box/count", "changes": true}));
+    assert!(!failed, "{text}");
+    has(&text, "17, 18  /obj/box/weld  changes it");
+
+    let (text, failed) = server.call("callers", json!({"proc": "nosuch"}));
     assert!(failed);
     assert!(text.contains("no proc named nosuch"), "{text}");
-    assert!(call("callers", json!({})).1);
-    assert!(call("nosuch", json!({})).1);
+    assert!(server.call("callers", json!({})).1);
+    assert!(server.call("nosuch", json!({})).1);
+    server.stop();
+}
 
-    drop(send);
-    drop(stdin);
-    assert!(server.wait().unwrap().success());
+#[test]
+fn mcp_answers_for_the_project_a_call_names() {
+    let main = Project::new("mcp_main");
+    let other = Project::new("mcp_other");
+    other.append("code/global.dm", "\n/proc/only_here()\n\tannounce(\"other\")\n");
+    let ask = |project: Option<&Path>| match project {
+        Some(path) => json!({"proc": "announce", "project": path}),
+        None => json!({"proc": "announce"}),
+    };
+    let first = |text: &str| text.lines().next().unwrap().to_owned();
+
+    let mut server = Server::start(&main.0);
+    for _ in 0..2 {
+        let text = server.call("callers", ask(None)).0;
+        assert_eq!(first(&text), format!("In {}:", main.0.display()));
+        assert!(!text.contains("only_here"), "{text}");
+        // A folder inside the project will do.
+        let text = server.call("callers", ask(Some(&other.0.join("code")))).0;
+        assert_eq!(first(&text), format!("In {}:", other.0.display()));
+        has(&text, "33  /proc/only_here");
+    }
+    assert!(server.call("callers", ask(Some(&main.0.join("nosuch")))).1);
+    server.stop();
+
+    // Started somewhere with no project, it needs to be told.
+    let empty = std::env::temp_dir().join("dreamgraph_no_project");
+    std::fs::create_dir_all(&empty).unwrap();
+    let mut server = Server::start(&empty);
+    assert_eq!(server.tools()[2]["inputSchema"]["required"], json!(["proc", "project"]));
+    let (text, failed) = server.call("callers", ask(None));
+    assert!(failed && text.contains("as project"), "{text}");
+    has(&server.call("callers", ask(Some(&other.0))).0, "33  /proc/only_here");
+    server.stop();
 }

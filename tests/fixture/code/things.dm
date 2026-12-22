@@ -50,3 +50,9 @@
 
 /obj/thing/fragile/proc/hit_fragile(obj/thing/fragile/target)
 	target.damage(6)
+
+/obj/thing/proc/by_string()
+	call(src, "damage")()
+
+/obj/thing/Click()
+	return
